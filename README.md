@@ -40,7 +40,7 @@ Audio routing  (select a device, press r to choose its output)
 ## Install
 
 ```sh
-git clone https://github.com/<your-user>/bluepatch.git
+git clone https://github.com/ghaneshmouthouvel/bluepatch.git
 ln -s "$PWD/bluepatch/bluepatch" ~/.local/bin/bluepatch
 bluepatch
 ```
