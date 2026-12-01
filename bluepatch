@@ -556,7 +556,12 @@ class PipeWire:
                 names[o["id"]] = p.get("node.name", "")
                 mc = p.get("media.class", "")
                 if mc == "Audio/Sink":
+                    label = " ".join(str(p.get(k, "")) for k in
+                                     ("node.name", "node.description", "api.alsa.path")).lower()
                     sinks.append({"id": o["id"], "serial": p.get("object.serial", o["id"]),
+                                  "state": info.get("state"),
+                                  # speakers in a monitor/TV: they vanish when the screen sleeps
+                                  "monitor": "hdmi" in label or "displayport" in label,
                                   "name": p.get("node.name", ""),
                                   "desc": p.get("node.description") or p.get("node.name", "?"),
                                   "address": addr_key(p.get("api.bluez5.address", "")),
@@ -800,20 +805,31 @@ def save_routes(routes):
     os.replace(tmp, ROUTES_FILE)
 
 
+def monitor_playing(snap):
+    """True if audio is playing on a monitor's speakers (HDMI / DisplayPort).
+    Checks the output itself, so it also works through Easy Effects or party mode."""
+    return any(s.get("monitor") and s.get("state") == "running" for s in snap["sinks"])
+
+
 class SleepGuard:
     """Stops the PC from suspending by itself while a phone is playing.
 
-    Uses GNOME's session inhibitor with the "suspend" flag only, so the screen
-    still blanks and locks on its normal timeout, and a manual suspend (menu,
-    lid) still works. Without GNOME it falls back to a logind sleep inhibitor.
-    Released GRACE seconds after playback stops (pauses between songs)."""
+    Uses GNOME's session inhibitor. Normally only the "suspend" flag, so the
+    screen still blanks and locks on its normal timeout. When the music plays
+    on a monitor's speakers (HDMI/DisplayPort), it also sets the "idle" flag:
+    a sleeping monitor drops its speakers and audio would jump to the laptop.
+    A manual suspend (menu, lid) always still works. Without GNOME it falls
+    back to a logind sleep inhibitor. Released GRACE seconds after playback
+    stops (pauses between songs)."""
 
     GRACE = 30
-    GNOME_SUSPEND = 4  # GsmInhibitorFlag: suspend (8 would be idle = no screen lock)
+    GNOME_SUSPEND = 4  # GsmInhibitorFlag: suspend
+    GNOME_IDLE = 8     # GsmInhibitorFlag: idle (screen does not blank or lock)
 
     def __init__(self):
         self.cookie = None   # GNOME inhibitor cookie
         self.fd = None       # logind inhibitor file descriptor
+        self.flags = 0
         self.last_active = 0.0
         self.reason = ""
 
@@ -821,34 +837,95 @@ class SleepGuard:
     def held(self):
         return self.cookie is not None or self.fd is not None
 
-    def update(self, playing_names):
+    @property
+    def keeps_screen_on(self):
+        return self.held and bool(self.flags & self.GNOME_IDLE)
+
+    def update(self, playing_names, keep_screen_on=False):
         now = time.time()
         if playing_names:
             self.last_active = now
             self.reason = "Playing Bluetooth audio from " + ", ".join(playing_names)
+            flags = self.GNOME_SUSPEND | (self.GNOME_IDLE if keep_screen_on else 0)
+        else:
+            flags = self.flags  # grace period: keep what we have
         want = bool(playing_names) or (self.held and now - self.last_active < self.GRACE)
+        if want and self.held and flags != self.flags and self.cookie is not None:
+            self._release(quiet=True)  # flags changed (music moved to/from monitor speakers)
         if want and not self.held:
-            self._take()
+            self._take(flags)
         elif not want and self.held:
             self._release()
 
-    def _take(self):
+    def _take(self, flags):
         try:
             sm = dbus.Interface(dbus.SessionBus().get_object(
                 "org.gnome.SessionManager", "/org/gnome/SessionManager"), "org.gnome.SessionManager")
-            self.cookie = int(sm.Inhibit("bluepatch", dbus.UInt32(0), self.reason,
-                                         dbus.UInt32(self.GNOME_SUSPEND)))
+            self.cookie = int(sm.Inhibit("bluepatch", dbus.UInt32(0), self.reason, dbus.UInt32(flags)))
+            self.flags = flags
         except dbus.DBusException:
             try:
                 lg = dbus.Interface(dbus.SystemBus().get_object(
                     "org.freedesktop.login1", "/org/freedesktop/login1"), "org.freedesktop.login1.Manager")
                 self.fd = lg.Inhibit("sleep", "bluepatch", self.reason, "block").take()
+                self.flags = self.GNOME_SUSPEND
             except (dbus.DBusException, AttributeError):
                 STATE.set_status("Could not stop the PC from sleeping (no inhibitor service).")
                 return
-        STATE.set_status(f"{self.reason}: the PC will not sleep by itself (screen can still lock).")
+        if self.keeps_screen_on:
+            STATE.set_status(f"{self.reason} on monitor speakers: the monitor stays on and the PC "
+                             "stays awake; the screen still locks when idle.")
+        else:
+            STATE.set_status(f"{self.reason}: the PC will not sleep by itself (screen can still lock).")
 
-    def _release(self):
+    @staticmethod
+    def _gsetting(schema, key, kind):
+        try:
+            from gi.repository import Gio
+            src = Gio.SettingsSchemaSource.get_default()
+            if not src or not src.lookup(schema, True):
+                return None  # schema missing: Gio.Settings.new() would abort the process
+            return getattr(Gio.Settings.new(schema), f"get_{kind}")(key)
+        except Exception:
+            return None
+
+    def auto_lock(self):
+        """While we keep the screen on, GNOME no longer locks it by itself (its lock
+        comes with the screen turning off). So lock it ourselves after the user's
+        usual idle time; the monitor stays on and keeps playing."""
+        if not self.keeps_screen_on:
+            return
+        # Safety net: if GNOME turned the monitor off anyway (e.g. on the lock
+        # screen), switch it back on so its speakers keep playing.
+        try:
+            dc = dbus.Interface(dbus.SessionBus().get_object(
+                "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig"),
+                "org.freedesktop.DBus.Properties")
+            if int(dc.Get("org.gnome.Mutter.DisplayConfig", "PowerSaveMode")) != 0:
+                dc.Set("org.gnome.Mutter.DisplayConfig", "PowerSaveMode", dbus.Int32(0))
+                STATE.set_status("Turned the monitor back on so its speakers keep playing.")
+        except dbus.DBusException:
+            pass
+        delay = self._gsetting("org.gnome.desktop.session", "idle-delay", "uint")
+        enabled = self._gsetting("org.gnome.desktop.screensaver", "lock-enabled", "boolean")
+        if not delay or not enabled:
+            return  # the user has screen lock off
+        try:
+            bus = dbus.SessionBus()
+            idle_ms = bus.get_object("org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core") \
+                .GetIdletime(dbus_interface="org.gnome.Mutter.IdleMonitor")
+            if idle_ms < delay * 1000:
+                return
+            saver = dbus.Interface(bus.get_object("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
+                                   "org.gnome.ScreenSaver")
+            if saver.GetActive():
+                return  # already locked
+            saver.Lock()
+            STATE.set_status("Screen locked after idle; the monitor stays on for the music.")
+        except dbus.DBusException:
+            pass
+
+    def _release(self, quiet=False):
         try:
             if self.cookie is not None:
                 sm = dbus.Interface(dbus.SessionBus().get_object(
@@ -859,7 +936,9 @@ class SleepGuard:
         if self.fd is not None:
             os.close(self.fd)
         self.cookie = self.fd = None
-        STATE.set_status("Bluetooth audio stopped: normal sleep settings apply again.")
+        self.flags = 0
+        if not quiet:
+            STATE.set_status("Bluetooth audio stopped: normal sleep and screen settings apply again.")
 
 
 def party_node(address):
@@ -993,7 +1072,8 @@ class Router:
         names = sorted({self.bt.name_of(p) if (p := self.bt.path_of(s["address"]))
                         else (s["desc"] or s["address"])
                         for s in snap["streams"] if s.get("running")})
-        self.sleep_guard.update(names)
+        self.sleep_guard.update(names, keep_screen_on=bool(names) and monitor_playing(snap))
+        self.sleep_guard.auto_lock()
 
     @staticmethod
     def _mtime():
@@ -1929,9 +2009,13 @@ def draw(stdscr, bt, snap, devs, ui, router, svc, colors):
         colors["ok"] if recv else colors["dim"])
     if wide:
         playing = any(s.get("running") for s in snap["streams"])
-        put(stdscr, y, 68, "Auto-sleep: " + ("paused while music plays (screen can still lock)"
-                                             if playing else "normal"),
-            colors["ok"] if playing else colors["dim"])
+        if playing and monitor_playing(snap):
+            text = "paused; monitor stays on, screen still locks (music on monitor speakers)"
+        elif playing:
+            text = "paused while music plays (screen can still lock)"
+        else:
+            text = "normal"
+        put(stdscr, y, 68, "Auto-sleep: " + text, colors["ok"] if playing else colors["dim"])
     y += 1
     default = snap["default"]
     out_desc = sinks_by_name.get(default, {}).get("desc", default or "?")
