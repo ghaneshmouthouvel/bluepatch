@@ -68,7 +68,7 @@ the service. The service does not handle pairing; open the UI to pair.
 bluepatch list                                  # devices, outputs, routes
 bluepatch connect "Phone"                       # a unique part of the name is enough
 bluepatch route "Phone" hdmi                    # one output
-bluepatch route "Phone" hdmi "Speaker"        # party mode: several outputs
+bluepatch route "Phone" hdmi "Speaker"          # party mode: several outputs
 bluepatch delay "Phone" hdmi 80                 # extra delay for one party output (ms)
 bluepatch volume "Phone" 60%                    # or +5% / -5%
 bluepatch route "Phone" default                 # follow the default output again
