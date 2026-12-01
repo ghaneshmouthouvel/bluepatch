@@ -177,6 +177,15 @@ impl SleepGuard {
             let _ = c.call_method(Some(dc.0), dc.1, props, "Set", &(dc.0, "PowerSaveMode", Value::from(0i32)));
             status("Turned the monitor back on so its speakers keep playing.");
         }
+        let saver = ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver");
+        let call = |m: &str| c.call_method(Some(saver.0), saver.1, Some(saver.0), m, &());
+        let locked = call("GetActive").ok().and_then(|m| m.body().deserialize::<bool>().ok()).unwrap_or(false);
+        if locked {
+            // GNOME blanks the lock screen (monitor off, speakers gone): keep it lit.
+            // This only wakes the display; the screen stays locked.
+            let _ = call("WakeUpScreen");
+            return;
+        }
         if delay == 0 || !enabled {
             return; // the user has screen lock off
         }
@@ -191,16 +200,10 @@ impl SleepGuard {
             .ok()
             .and_then(|m| m.body().deserialize::<u64>().ok())
             .unwrap_or(0);
-        if idle_ms < delay * 1000 {
-            return;
-        }
-        let saver = ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver");
-        let active = c
-            .call_method(Some(saver.0), saver.1, Some(saver.0), "GetActive", &())
-            .ok()
-            .and_then(|m| m.body().deserialize::<bool>().ok())
-            .unwrap_or(true);
-        if !active && c.call_method(Some(saver.0), saver.1, Some(saver.0), "Lock", &()).is_ok() {
+        if idle_ms >= delay * 1000 && call("Lock").is_ok() {
+            // locking while idle makes GNOME blank at once; wake it straight back up
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = call("WakeUpScreen");
             status("Screen locked after idle; the monitor stays on for the music.");
         }
     }

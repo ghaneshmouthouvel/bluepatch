@@ -30,6 +30,10 @@ pub struct Router {
     ee_seen: u64,
     ee_tried: HashSet<String>,
     pub sleep: SleepGuard,
+    /// music is on monitor speakers; sticky while the phone plays, because a
+    /// sleeping monitor makes its output vanish (and that must not end it)
+    monitor_mode: bool,
+    monitor_idle_since: Option<Instant>,
     events: Option<Sender<Event>>,
 }
 
@@ -51,6 +55,8 @@ impl Router {
             ee_seen: 0,
             ee_tried: HashSet::new(),
             sleep: SleepGuard::default(),
+            monitor_mode: false,
+            monitor_idle_since: None,
             events,
         }
     }
@@ -161,8 +167,28 @@ impl Router {
             .collect();
         names.sort();
         names.dedup();
-        let monitor = monitor_playing(&snap);
-        self.sleep.update(&names, !names.is_empty() && monitor);
+        if !names.is_empty() {
+            let running = monitor_playing(&snap);
+            let present = snap.sinks.iter().any(|s| s.monitor);
+            if running {
+                self.monitor_mode = true;
+                self.monitor_idle_since = None;
+            } else if present {
+                // monitor output exists but is unused: the music moved elsewhere
+                // (give it 15 s, it also looks like this while the monitor wakes)
+                let since = *self.monitor_idle_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > Duration::from_secs(15) {
+                    self.monitor_mode = false;
+                }
+            } else {
+                self.monitor_idle_since = None; // output gone: monitor asleep, keep the mode
+            }
+        }
+        self.sleep.update(&names, !names.is_empty() && self.monitor_mode);
+        if !self.sleep.held() {
+            self.monitor_mode = false;
+            self.monitor_idle_since = None;
+        }
         self.sleep.auto_lock();
     }
 
