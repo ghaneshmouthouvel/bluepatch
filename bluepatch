@@ -193,10 +193,13 @@ class Bluetooth:
     """Keeps a live copy of BlueZ objects, updated from D-Bus signals.
     watch=False: one-shot copy (command line use, no main loop needed)."""
 
-    def __init__(self, register_agent=True, on_change=None, watch=True):
+    def __init__(self, register_agent=True, on_change=None, watch=True, only_routing=False):
         self.bus = dbus.SystemBus()
         self.lock = threading.RLock()
         self.objects = {}
+        # only_routing: don't wake up for changes that can't affect routing (the
+        # phone reports its playback position every second while playing)
+        self.only_routing = only_routing
         self.adapter_path = None
         self.on_change = on_change or (lambda: None)
         self.receive_mode_set_by_us = False
@@ -255,7 +258,16 @@ class Bluetooth:
             props.update(changed)
             for k in invalidated:
                 props.pop(k, None)
+        if self.only_routing and not self._matters_for_routing(str(iface), changed):
+            return
         self.on_change()
+
+    ROUTING_KEYS = {"org.bluez.Device1": {"Connected", "Paired", "Trusted", "Alias", "Name", "UUIDs"},
+                    "org.bluez.Adapter1": {"Powered"}}
+
+    def _matters_for_routing(self, iface, changed):
+        keys = self.ROUTING_KEYS.get(iface)
+        return bool(keys and keys & set(map(str, changed)))
 
     def _owner_changed(self, owner):
         if not owner:
@@ -465,11 +477,15 @@ class PipeWire:
     TRACKED = {"PipeWire:Interface:Node", "PipeWire:Interface:Link",
                "PipeWire:Interface:Metadata", "PipeWire:Interface:Device"}
 
-    def __init__(self, on_change=None, monitor=True):
+    def __init__(self, on_change=None, monitor=True, volume=True):
         self.lock = threading.Lock()
         self.objects = {}
         self.snap = {"sinks": [], "default": None, "streams": [], "volume": "?"}
         self.on_change = on_change or (lambda: None)
+        # volume=False (service): skip the default-output volume, which only the
+        # UI shows; it needs a wpctl run and Device tracking on every change
+        self.volume = volume
+        self.tracked = self.TRACKED if volume else self.TRACKED - {"PipeWire:Interface:Device"}
         self.ready = threading.Event()
         if monitor:
             threading.Thread(target=self._run, daemon=True).start()
@@ -529,10 +545,25 @@ class PipeWire:
                 if t is None:  # {"id": N, "info": null} = removed
                     if self.objects.pop(o.get("id"), None) is not None:
                         changed = True
-                elif t in self.TRACKED:
-                    self.objects[o["id"]] = o
+                elif t in self.tracked:
+                    self.objects[o["id"]] = self._slim(o)
                     changed = True
         return changed
+
+    @staticmethod
+    def _slim(o):
+        """Keep only the fields we read; pw-dump objects carry a lot more."""
+        info = o.get("info") or {}
+        s = {"id": o["id"], "type": o["type"], "props": o.get("props") or {}}
+        if "metadata" in o:
+            s["metadata"] = [m for m in o.get("metadata") or [] if m.get("key") == "default.audio.sink"]
+        if info:
+            s["info"] = {k: info.get(k) for k in ("props", "state", "output-node-id", "input-node-id")}
+            props_params = (info.get("params") or {}).get("Props")
+            if props_params:
+                s["info"]["params"] = {"Props": [{k: p.get(k) for k in ("channelVolumes", "mute")}
+                                                 for p in props_params if isinstance(p, dict)]}
+        return s
 
     @staticmethod
     def _soft_volume(info):
@@ -590,17 +621,21 @@ class PipeWire:
             s["linked"] = sorted(names.get(n, "?") for n in links.get(s["id"], ()))
         # Volume: sinks with a hardware mixer keep it on the card's route, not the
         # node, so ask WirePlumber. Runs only when PipeWire reports a change.
-        out = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]).split()
-        try:
-            volume = f"{round(float(out[1]) * 100)}%" + (" (muted)" if "[MUTED]" in out else "")
-        except (IndexError, ValueError):
-            volume = "?"
+        volume = "?"
+        if self.volume:
+            out = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]).split()
+            try:
+                volume = f"{round(float(out[1]) * 100)}%" + (" (muted)" if "[MUTED]" in out else "")
+            except (IndexError, ValueError):
+                pass
         snap = {"sinks": sinks, "default": default, "streams": streams, "own_streams": own,
                 "volume": volume}
         with self.lock:
+            same = snap == self.snap
             self.snap = snap
         self.ready.set()
-        self.on_change()
+        if not same:  # e.g. port or latency updates don't change anything we use
+            self.on_change()
 
 
 def route_stream(stream_id, sink_name, sinks):
@@ -878,14 +913,19 @@ class SleepGuard:
         else:
             STATE.set_status(f"{self.reason}: the PC will not sleep by itself (screen can still lock).")
 
-    @staticmethod
-    def _gsetting(schema, key, kind):
+    _settings = {}
+
+    @classmethod
+    def _gsetting(cls, schema, key, kind):
         try:
-            from gi.repository import Gio
-            src = Gio.SettingsSchemaSource.get_default()
-            if not src or not src.lookup(schema, True):
-                return None  # schema missing: Gio.Settings.new() would abort the process
-            return getattr(Gio.Settings.new(schema), f"get_{kind}")(key)
+            if schema not in cls._settings:  # create once; it stays up to date by itself
+                from gi.repository import Gio
+                src = Gio.SettingsSchemaSource.get_default()
+                # a missing schema makes Gio.Settings.new() abort the process
+                cls._settings[schema] = (Gio.Settings.new(schema)
+                                         if src and src.lookup(schema, True) else None)
+            s = cls._settings[schema]
+            return getattr(s, f"get_{kind}")(key) if s else None
         except Exception:
             return None
 
@@ -1291,22 +1331,43 @@ def run_daemon():
 
     def run_apply():
         pending["scheduled"] = False
-        router.reload_if_changed()
-        router.apply()
-        return False
-
-    bt = Bluetooth(register_agent=False, on_change=schedule)
-    pw = PipeWire(on_change=lambda: GLib.idle_add(schedule))
-    router = Router(pw, bt)
-
-    def check_routes_file():
         if router.reload_if_changed():
             print("routes reloaded", file=sys.stderr, flush=True)
-            router.apply()
-        router.update_sleep_guard()  # releases the no-sleep lock after the grace period
-        return True
+        router.apply()
+        start_guard_tick()
+        return False
 
-    GLib.timeout_add_seconds(2, check_routes_file)
+    # No polling: everything below is woken by events. The only timer runs
+    # while music plays (no-sleep lock held), for the grace period and auto-lock.
+    guard = {"tick": False}
+
+    def guard_tick():
+        router.update_sleep_guard()
+        guard["tick"] = router.sleep_guard.held
+        return guard["tick"]  # False stops the timer once the lock is released
+
+    def start_guard_tick():
+        if router.sleep_guard.held and not guard["tick"]:
+            guard["tick"] = True
+            GLib.timeout_add_seconds(5, guard_tick)
+
+    bt = Bluetooth(register_agent=False, on_change=schedule, only_routing=True)
+    pw = PipeWire(on_change=lambda: GLib.idle_add(schedule), volume=False)
+    router = Router(pw, bt)
+
+    # routes.json edits (UI, command line, by hand): inotify on the folder, since
+    # saves replace the file
+    from gi.repository import Gio
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    monitor = Gio.File.new_for_path(CONFIG_DIR).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+    def on_file_event(_monitor, f, other, _event):
+        # an atomic save is a rename of routes.json.tmp onto routes.json: check both names
+        names = {f.get_basename() if f else None, other.get_basename() if other else None}
+        if "routes.json" in names:
+            schedule()
+
+    monitor.connect("changed", on_file_event)
+    start_guard_tick()
     try:
         from gi.repository import GLibUnix
         signal_add = GLibUnix.signal_add
@@ -1333,6 +1394,13 @@ Wants=wireplumber.service
 ExecStart={exe} --daemon
 Restart=on-failure
 RestartSec=3
+# light background job: low CPU/IO priority, soft memory cap (party-mode
+# helper processes run in the same group, so this is not a hard limit)
+Nice=10
+CPUWeight=20
+IOSchedulingClass=idle
+MemoryHigh=96M
+TasksMax=64
 
 [Install]
 WantedBy=default.target
@@ -2010,9 +2078,9 @@ def draw(stdscr, bt, snap, devs, ui, router, svc, colors):
     if wide:
         playing = any(s.get("running") for s in snap["streams"])
         if playing and monitor_playing(snap):
-            text = "paused; monitor stays on, screen still locks (music on monitor speakers)"
+            text = "paused, monitor kept on (screen still locks)"
         elif playing:
-            text = "paused while music plays (screen can still lock)"
+            text = "paused while music plays (screen still locks)"
         else:
             text = "normal"
         put(stdscr, y, 68, "Auto-sleep: " + text, colors["ok"] if playing else colors["dim"])
