@@ -1,0 +1,801 @@
+#!/usr/bin/env python3
+"""bluepatch: TUI to use this PC as a Bluetooth speaker for a phone.
+
+The phone streams over A2DP to this PC; PipeWire plays it on the chosen
+output (HDMI, a Bluetooth speaker, etc.).
+
+Keys:
+  up/down  select device        d  toggle receive mode (discoverable + pairable)
+  s        scan nearby (30s)    c  connect/disconnect (pairs new devices first)
+  a        connect all trusted  t  toggle trust (auto-reconnect)
+  r        route: choose which output the selected device's audio plays on
+           (saved in ~/.config/bluepatch/routes.json)
+  x        forget device        o  choose default output speaker
+  space    play/pause phone     n / b  next / previous track
+  + / -    output volume        q  quit
+"""
+
+import curses
+import json
+import locale
+import os
+import subprocess
+import threading
+import time
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+BUS = "org.bluez"
+AGENT_PATH = "/org/bluez/bluepatch_agent"
+A2DP_SOURCE_UUID = "0000110a-0000-1000-8000-00805f9b34fb"
+SCAN_SECONDS = 30  # scan auto-stops after this long
+
+
+class Rejected(dbus.DBusException):
+    _dbus_error_name = "org.bluez.Error.Rejected"
+
+
+# ---------------------------------------------------------------- shared state
+
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.prompt = None  # dict: text, ok, err, device_path
+        self.status = "Ready. Press d to let your phone find this PC."
+        self.status_time = time.time()
+
+    def set_status(self, msg):
+        with self.lock:
+            self.status = msg
+            self.status_time = time.time()
+
+
+STATE = State()
+
+
+# ---------------------------------------------------------------- pairing agent
+
+class Agent(dbus.service.Object):
+    """BlueZ pairing agent. Asks the user in the TUI before accepting."""
+
+    def __init__(self, bus, devname):
+        super().__init__(bus, AGENT_PATH)
+        self.bus = bus
+        self.devname = devname
+
+    def _ask(self, text, device, ok, err, on_accept=None):
+        def accept():
+            if on_accept:
+                on_accept()
+            ok()
+
+        def reject():
+            err(Rejected("Rejected by user"))
+
+        with STATE.lock:
+            if STATE.prompt:  # one prompt at a time
+                reject()
+                return
+            STATE.prompt = {"text": text, "ok": accept, "err": reject,
+                            "device": device}
+
+    def _trust(self, device):
+        try:
+            props = dbus.Interface(self.bus.get_object(BUS, device),
+                                   "org.freedesktop.DBus.Properties")
+            props.Set("org.bluez.Device1", "Trusted", True)
+        except dbus.DBusException:
+            pass
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+    def Release(self):
+        pass
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="",
+                         async_callbacks=("ok", "err"))
+    def AuthorizeService(self, device, uuid, ok, err):
+        try:
+            props = dbus.Interface(self.bus.get_object(BUS, device),
+                                   "org.freedesktop.DBus.Properties")
+            if props.Get("org.bluez.Device1", "Trusted"):
+                ok()
+                return
+        except dbus.DBusException:
+            pass
+        self._ask(f"Allow {self.devname(device)} to connect?", device, ok, err)
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="",
+                         async_callbacks=("ok", "err"))
+    def RequestConfirmation(self, device, passkey, ok, err):
+        self._ask(f"Pair with {self.devname(device)}?\n"
+                  f"Check the phone shows: {passkey:06d}",
+                  device, ok, err, on_accept=lambda: self._trust(device))
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="",
+                         async_callbacks=("ok", "err"))
+    def RequestAuthorization(self, device, ok, err):
+        self._ask(f"Pair with {self.devname(device)}?", device, ok, err,
+                  on_accept=lambda: self._trust(device))
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="s")
+    def RequestPinCode(self, device):
+        STATE.set_status(f"{self.devname(device)} asked for PIN; using 0000")
+        return "0000"
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="u")
+    def RequestPasskey(self, device):
+        raise Rejected("Passkey entry not supported")
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="ouq", out_signature="")
+    def DisplayPasskey(self, device, passkey, entered):
+        STATE.set_status(f"Passkey for {self.devname(device)}: {passkey:06d}")
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
+    def DisplayPinCode(self, device, pincode):
+        STATE.set_status(f"PIN for {self.devname(device)}: {pincode}")
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+    def Cancel(self):
+        with STATE.lock:
+            STATE.prompt = None
+        STATE.set_status("Pairing cancelled by the other device.")
+
+
+# ---------------------------------------------------------------- bluetooth
+
+class Bluetooth:
+    def __init__(self):
+        self.bus = dbus.SystemBus()
+        self.om = dbus.Interface(self.bus.get_object(BUS, "/"),
+                                 "org.freedesktop.DBus.ObjectManager")
+        self.objects = {}
+        self.adapter_path = None
+        self.refresh()
+        if not self.adapter_path:
+            raise SystemExit("No Bluetooth adapter found.")
+        self.agent = Agent(self.bus, self.name_of)
+        mgr = dbus.Interface(self.bus.get_object(BUS, "/org/bluez"),
+                             "org.bluez.AgentManager1")
+        mgr.RegisterAgent(AGENT_PATH, "DisplayYesNo")
+        mgr.RequestDefaultAgent(AGENT_PATH)
+        self.receive_mode_set_by_us = False
+        self.scan_set_by_us = False
+        self.scan_deadline = None
+
+    def refresh(self):
+        self.objects = self.om.GetManagedObjects()
+        for path, ifaces in self.objects.items():
+            if "org.bluez.Adapter1" in ifaces:
+                self.adapter_path = path
+                break
+
+    def _props(self, path):
+        return dbus.Interface(self.bus.get_object(BUS, path),
+                              "org.freedesktop.DBus.Properties")
+
+    @property
+    def adapter(self):
+        return self.objects.get(self.adapter_path, {}).get("org.bluez.Adapter1", {})
+
+    def name_of(self, path):
+        dev = self.objects.get(path, {}).get("org.bluez.Device1", {})
+        return str(dev.get("Alias") or dev.get("Name") or path.rsplit("/", 1)[-1])
+
+    def devices(self):
+        out = []
+        for path, ifaces in self.objects.items():
+            d = ifaces.get("org.bluez.Device1")
+            if not d or not str(path).startswith(self.adapter_path):
+                continue
+            known = d.get("Paired") or d.get("Connected")
+            # nearby (unpaired) devices: only show ones that advertise a name
+            if not known and not d.get("Name"):
+                continue
+            out.append({
+                "rssi": int(d["RSSI"]) if "RSSI" in d else None,
+                "path": str(path),
+                "name": str(d.get("Alias") or d.get("Name") or d.get("Address")),
+                "address": str(d.get("Address")),
+                "icon": str(d.get("Icon", "")),
+                "paired": bool(d.get("Paired")),
+                "trusted": bool(d.get("Trusted")),
+                "connected": bool(d.get("Connected")),
+                "can_send_audio": A2DP_SOURCE_UUID in [str(u) for u in d.get("UUIDs", [])],
+            })
+        out.sort(key=lambda d: (not d["connected"], not d["paired"],
+                                "phone" not in d["icon"],
+                                -(d["rssi"] if d["rssi"] is not None else -999),
+                                d["name"].lower()))
+        return out
+
+    @property
+    def scanning(self):
+        return bool(self.adapter.get("Discovering"))
+
+    def set_scan(self, on):
+        a = dbus.Interface(self.bus.get_object(BUS, self.adapter_path), "org.bluez.Adapter1")
+        if on:
+            self._props(self.adapter_path).Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
+            a.SetDiscoveryFilter({"Transport": "bredr"})  # classic BT: phones, speakers
+            a.StartDiscovery()
+            self.scan_deadline = time.time() + SCAN_SECONDS
+        else:
+            a.StopDiscovery()
+            self.scan_deadline = None
+        self.scan_set_by_us = on
+
+    def scan_seconds_left(self):
+        if self.scan_deadline is None:
+            return None
+        return max(0, int(self.scan_deadline - time.time() + 0.999))
+
+    def pair_and_connect(self, path):
+        name = self.name_of(path)
+        STATE.set_status(f"Pairing with {name}... confirm the code on both devices.")
+        dev = dbus.Interface(self.bus.get_object(BUS, path), "org.bluez.Device1")
+
+        def paired(*_):
+            try:
+                self.set_trusted(path, True)
+            except dbus.DBusException:
+                pass
+            self.connect(path)
+
+        dev.Pair(reply_handler=paired,
+                 error_handler=lambda e: STATE.set_status(
+                     f"Pairing with {name} failed: {e.get_dbus_message()}"),
+                 timeout=60)
+
+    def player(self, device_path=None):
+        """Return (path, props) of the AVRCP media player for device_path,
+        else the first one found."""
+        players = [(str(p), i["org.bluez.MediaPlayer1"]) for p, i in self.objects.items()
+                   if "org.bluez.MediaPlayer1" in i]
+        if device_path:
+            for p, props in players:
+                if p.startswith(device_path + "/"):
+                    return p, props
+        return players[0] if players else (None, None)
+
+    def connect_all(self):
+        todo = [d for d in self.devices() if d["paired"] and d["trusted"] and not d["connected"]]
+        for d in todo:
+            self.connect(d["path"])
+        STATE.set_status(f"Connecting {len(todo)} device(s): " + ", ".join(d["name"] for d in todo)
+                         if todo else "All trusted devices are already connected.")
+
+    def set_power(self, on):
+        self._props(self.adapter_path).Set("org.bluez.Adapter1", "Powered", dbus.Boolean(on))
+
+    def set_receive_mode(self, on):
+        p = self._props(self.adapter_path)
+        if on:
+            p.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
+            p.Set("org.bluez.Adapter1", "DiscoverableTimeout", dbus.UInt32(180))
+            p.Set("org.bluez.Adapter1", "PairableTimeout", dbus.UInt32(180))
+        p.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(on))
+        p.Set("org.bluez.Adapter1", "Discoverable", dbus.Boolean(on))
+        self.receive_mode_set_by_us = on
+
+    def set_trusted(self, path, on):
+        self._props(path).Set("org.bluez.Device1", "Trusted", dbus.Boolean(on))
+
+    def _async(self, path, iface, method, done_msg, *args):
+        obj = dbus.Interface(self.bus.get_object(BUS, path), iface)
+        getattr(obj, method)(*args,
+                             reply_handler=lambda *a: STATE.set_status(done_msg),
+                             error_handler=lambda e: STATE.set_status(
+                                 f"{method} failed: {e.get_dbus_message()}"),
+                             timeout=30)
+
+    def connect(self, path):
+        STATE.set_status(f"Connecting {self.name_of(path)}...")
+        self._async(path, "org.bluez.Device1", "Connect", f"Connected {self.name_of(path)}.")
+
+    def disconnect(self, path):
+        STATE.set_status(f"Disconnecting {self.name_of(path)}...")
+        self._async(path, "org.bluez.Device1", "Disconnect", f"Disconnected {self.name_of(path)}.")
+
+    def forget(self, path):
+        name = self.name_of(path)
+        self._async(self.adapter_path, "org.bluez.Adapter1", "RemoveDevice",
+                    f"Forgot {name}.", dbus.ObjectPath(path))
+
+    def player_cmd(self, cmd, device_path=None):
+        path, _ = self.player(device_path)
+        if not path:
+            STATE.set_status("No phone media controls available (connect a phone first).")
+            return
+        self._async(path, "org.bluez.MediaPlayer1", cmd, f"{cmd} sent.")
+
+    def shutdown(self):
+        try:
+            if self.scan_set_by_us and self.scanning:
+                self.set_scan(False)
+            if self.receive_mode_set_by_us:
+                self.set_receive_mode(False)
+            mgr = dbus.Interface(self.bus.get_object(BUS, "/org/bluez"),
+                                 "org.bluez.AgentManager1")
+            mgr.UnregisterAgent(AGENT_PATH)
+        except dbus.DBusException:
+            pass
+
+
+# ---------------------------------------------------------------- audio (PipeWire)
+
+def run(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def audio_state():
+    """Return (sinks, default_sink_name, bt_streams).
+
+    bt_streams: audio coming in from Bluetooth devices (phones). Each has the
+    PipeWire node id/serial, the device address and the sinks it is linked to.
+    """
+    try:
+        dump = json.loads(run(["pw-dump"]) or "[]")
+    except json.JSONDecodeError:
+        dump = []
+    sinks, streams, default = [], [], None
+    names = {}
+    links = {}  # output node id -> set of input node ids
+    for o in dump:
+        t = o.get("type")
+        if t == "PipeWire:Interface:Node":
+            p = o.get("info", {}).get("props", {})
+            names[o["id"]] = p.get("node.name", "")
+            mc = p.get("media.class", "")
+            if mc == "Audio/Sink":
+                sinks.append({"id": o["id"], "serial": p.get("object.serial", o["id"]),
+                              "name": p.get("node.name", ""),
+                              "desc": p.get("node.description") or p.get("node.name", "?"),
+                              "bt": bool(p.get("api.bluez5.address"))})
+            elif p.get("api.bluez5.address") and mc in ("Stream/Output/Audio", "Audio/Source"):
+                streams.append({"id": o["id"], "address": p["api.bluez5.address"].upper(),
+                                "desc": p.get("node.description", "")})
+        elif t == "PipeWire:Interface:Link":
+            i = o.get("info", {})
+            links.setdefault(i.get("output-node-id"), set()).add(i.get("input-node-id"))
+        elif t == "PipeWire:Interface:Metadata" and o.get("props", {}).get("metadata.name") == "default":
+            for m in o.get("metadata", []):
+                if m.get("key") == "default.audio.sink":
+                    v = m.get("value") or {}
+                    default = v.get("name") if isinstance(v, dict) else None
+    for s in streams:
+        s["linked"] = sorted(names.get(n, "?") for n in links.get(s["id"], ()))
+    return sinks, default, streams
+
+
+# ---------------------------------------------------------------- per-device routes
+
+ROUTES_FILE = os.path.expanduser("~/.config/bluepatch/routes.json")
+
+
+def load_routes():
+    try:
+        with open(ROUTES_FILE) as f:
+            return {k.upper(): v for k, v in json.load(f).items()}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_routes(routes):
+    os.makedirs(os.path.dirname(ROUTES_FILE), exist_ok=True)
+    with open(ROUTES_FILE, "w") as f:
+        json.dump(routes, f, indent=2)
+
+
+def route_stream(stream_id, sink):
+    """Send one stream to a sink (dict from audio_state), or back to default if None."""
+    if sink is None:
+        run(["pw-metadata", "-n", "default", "-d", str(stream_id), "target.object"])
+        run(["pw-metadata", "-n", "default", "-d", str(stream_id), "target.node"])
+    else:
+        run(["pw-metadata", "-n", "default", str(stream_id), "target.object", str(sink["serial"])])
+
+
+def volume():
+    out = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]).split()
+    try:
+        v = f"{round(float(out[1]) * 100)}%"
+        return v + (" (muted)" if "[MUTED]" in out else "")
+    except (IndexError, ValueError):
+        return "?"
+
+
+# ---------------------------------------------------------------- UI
+
+def put(win, y, x, text, attr=0):
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x >= w:
+        return
+    try:
+        win.addnstr(y, x, text, max(0, w - x - 1), attr)
+    except curses.error:
+        pass
+
+
+def modal(stdscr, lines, attr):
+    h, w = stdscr.getmaxyx()
+    bw = min(w - 4, max(len(l) for l in lines) + 6)
+    bh = len(lines) + 2
+    y0, x0 = max(0, (h - bh) // 2), max(0, (w - bw) // 2)
+    win = curses.newwin(bh, bw, y0, x0)
+    win.bkgd(" ", attr)
+    win.box()
+    for i, l in enumerate(lines):
+        put(win, i + 1, 3, l, attr)
+    win.refresh()
+    return win
+
+
+def chooser(stdscr, title, options, current, colors):
+    """options: list of (label, value). Returns chosen value, or KeyError-free
+    sentinel CANCEL when the user presses esc."""
+    idx = next((i for i, (_, v) in enumerate(options) if v == current), 0)
+    stdscr.timeout(-1)
+    try:
+        while True:
+            lines = [title + "  (enter = select, esc = cancel)", ""]
+            lines += [("> " if i == idx else "  ") + label
+                      + ("   [current]" if v == current else "")
+                      for i, (label, v) in enumerate(options)]
+            stdscr.refresh()
+            modal(stdscr, lines, colors["modal"])
+            k = stdscr.getch()
+            if k in (curses.KEY_UP, ord("k")):
+                idx = (idx - 1) % len(options)
+            elif k in (curses.KEY_DOWN, ord("j")):
+                idx = (idx + 1) % len(options)
+            elif k in (10, 13, curses.KEY_ENTER):
+                return options[idx][1]
+            elif k in (27, ord("q")):
+                return CANCEL
+    finally:
+        stdscr.timeout(500)
+
+
+CANCEL = object()
+
+
+def choose_output(stdscr, sinks, default, colors):
+    if not sinks:
+        STATE.set_status("No output devices found.")
+        return
+    v = chooser(stdscr, "Default output speaker", [(s["desc"], s["name"]) for s in sinks],
+                default, colors)
+    if v is CANCEL:
+        return
+    sink = next(s for s in sinks if s["name"] == v)
+    run(["wpctl", "set-default", str(sink["id"])])
+    STATE.set_status(f"Default output set to {sink['desc']}.")
+
+
+def choose_route(stdscr, dev, sinks, routes, colors):
+    """Pick which output this Bluetooth device's audio plays on."""
+    addr = dev["address"].upper()
+    options = [("Follow default output", None)]
+    options += [(s["desc"], s["name"]) for s in sinks
+                if s["name"] != f"bluez_output.{addr}"]  # can't loop a device to itself
+    v = chooser(stdscr, f"Play {dev['name']} audio on", options, routes.get(addr), colors)
+    if v is CANCEL:
+        return False
+    if v is None:
+        routes.pop(addr, None)
+    else:
+        routes[addr] = v
+    save_routes(routes)
+    label = next(l for l, val in options if val == v)
+    STATE.set_status(f"{dev['name']} audio → {label}.")
+    return True
+
+
+def confirm(stdscr, text, colors):
+    stdscr.timeout(-1)
+    try:
+        stdscr.refresh()
+        modal(stdscr, text.split("\n") + ["", "y = yes    n = no"], colors["modal"])
+        while True:
+            k = stdscr.getch()
+            if k in (ord("y"), ord("Y")):
+                return True
+            if k in (ord("n"), ord("N"), 27):
+                return False
+    finally:
+        stdscr.timeout(500)
+
+
+def main(stdscr):
+    curses.curs_set(0)
+    curses.set_escdelay(25)
+    curses.use_default_colors()
+    curses.init_pair(1, curses.COLOR_GREEN, -1)
+    curses.init_pair(2, curses.COLOR_YELLOW, -1)
+    curses.init_pair(3, curses.COLOR_CYAN, -1)
+    curses.init_pair(4, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+    curses.init_pair(5, curses.COLOR_RED, -1)
+    colors = {
+        "ok": curses.color_pair(1) | curses.A_BOLD,
+        "warn": curses.color_pair(2),
+        "accent": curses.color_pair(3) | curses.A_BOLD,
+        "modal": curses.color_pair(4) | curses.A_BOLD,
+        "off": curses.color_pair(5),
+        "dim": curses.A_DIM,
+    }
+    stdscr.timeout(500)
+
+    dbus.mainloop.glib.threads_init()
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    loop = GLib.MainLoop()
+    threading.Thread(target=loop.run, daemon=True).start()
+
+    bt = Bluetooth()
+    sel = 0
+    audio = ([], None, [])
+    last_audio = 0.0
+    vol = "?"
+    routes = load_routes()       # device address -> sink node.name
+    applied = {}                 # stream node id -> (sink name or None, time applied)
+
+    try:
+        while True:
+            # pending pairing / authorization prompt from the agent
+            with STATE.lock:
+                prompt = STATE.prompt
+            if prompt:
+                ok = confirm(stdscr, prompt["text"], colors)
+                with STATE.lock:
+                    STATE.prompt = None
+                GLib.idle_add(prompt["ok"] if ok else prompt["err"])
+                STATE.set_status("Accepted." if ok else "Rejected.")
+                continue
+
+            try:
+                bt.refresh()
+                if bt.scan_deadline is not None and (time.time() >= bt.scan_deadline or not bt.scanning):
+                    if bt.scanning:
+                        bt.set_scan(False)
+                        STATE.set_status(f"Scan finished after {SCAN_SECONDS}s. Press s to scan again.")
+                    bt.scan_deadline = None
+            except dbus.DBusException as e:
+                STATE.set_status(f"BlueZ error: {e.get_dbus_message()}")
+            if time.time() - last_audio > 1.5:
+                audio = audio_state()
+                vol = volume()
+                last_audio = time.time()
+            sinks, default_sink, streams = audio
+            devs = bt.devices()
+            sel = max(0, min(sel, len(devs) - 1))
+            ad = bt.adapter
+
+            # apply per-device routes to incoming Bluetooth audio streams
+            sinks_by_name = {s["name"]: s for s in sinks}
+            now = time.time()
+            for s in streams:
+                want = routes.get(s["address"])
+                prev = applied.get(s["id"])
+                if want is None:
+                    if prev and prev[0] is not None:
+                        route_stream(s["id"], None)
+                        applied[s["id"]] = (None, now)
+                        last_audio = now - 1.0
+                elif want in sinks_by_name and (not prev or prev[0] != want):
+                    route_stream(s["id"], sinks_by_name[want])
+                    applied[s["id"]] = (want, now)
+                    last_audio = now - 1.0
+            live_ids = {s["id"] for s in streams}
+            for sid in list(applied):
+                if sid not in live_ids:
+                    del applied[sid]
+
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            y = 0
+            put(stdscr, y, 1, "bluepatch", colors["accent"])
+            put(stdscr, y, 14, f"adapter {ad.get('Alias', '?')}")
+            y += 1
+            powered = bool(ad.get("Powered"))
+            recv = bool(ad.get("Discoverable")) and bool(ad.get("Pairable"))
+            put(stdscr, y, 1, "Bluetooth: ")
+            put(stdscr, y, 12, "ON " if powered else "OFF", colors["ok"] if powered else colors["off"])
+            put(stdscr, y, 17, "Receive mode: ")
+            put(stdscr, y, 31, "ON - phone can find this PC now" if recv
+                else "OFF (press d to pair a new phone)",
+                colors["ok"] if recv else colors["dim"])
+            y += 1
+            out_desc = next((s["desc"] for s in sinks if s["name"] == default_sink), default_sink or "?")
+            put(stdscr, y, 1, "Output:    ")
+            put(stdscr, y, 12, f"{out_desc}  vol {vol}", colors["accent"])
+            y += 1
+
+            ppath, pp = bt.player(devs[sel]["path"] if devs else None)
+            if pp:
+                track = pp.get("Track", {})
+                title = str(track.get("Title", "") or "")
+                artist = str(track.get("Artist", "") or "")
+                st = str(pp.get("Status", ""))
+                icon = {"playing": "▶", "paused": "⏸", "stopped": "■"}.get(st, "·")
+                put(stdscr, y, 1, "Playing:   ")
+                put(stdscr, y, 12, f"{icon} {artist + ' - ' if artist else ''}{title or '(no track info)'}",
+                    colors["ok"] if st == "playing" else 0)
+            else:
+                put(stdscr, y, 1, "Playing:   ")
+                put(stdscr, y, 12, "-", colors["dim"])
+            y += 1
+            put(stdscr, y, 0, "─" * (w - 1), colors["dim"])
+            y += 1
+
+            put(stdscr, y, 1, "Devices", curses.A_BOLD)
+            if bt.scanning:
+                left = bt.scan_seconds_left()
+                put(stdscr, y, 10, "scanning for nearby devices"
+                    + (f"... {left}s left" if left is not None else "...") + " (s to stop)", colors["ok"])
+            else:
+                put(stdscr, y, 10, "(s to scan nearby)", colors["dim"])
+            y += 1
+            if not devs:
+                put(stdscr, y, 3, "No devices. Press s to scan, or d and pick this PC on your phone.",
+                    colors["dim"])
+                y += 1
+            streaming_addrs = {s["address"] for s in streams}
+            for i, d in enumerate(devs):
+                if y >= h - 8:
+                    break
+                mark = "●" if d["connected"] else "○"
+                kind = "phone" if "phone" in d["icon"] else (d["icon"].replace("audio-", "") or "device")
+                tags = []
+                if not d["paired"]:
+                    tags.append("nearby" + (f" {d['rssi']}dBm" if d["rssi"] is not None else ""))
+                if d["trusted"]:
+                    tags.append("trusted")
+                if d["connected"]:
+                    tags.append("connected")
+                if d["address"].upper() in streaming_addrs:
+                    tags.append("♪ streaming")
+                line = f"{mark} {d['name'][:24]:<24} {kind:<10} {d['address']}  {' '.join(tags)}"
+                attr = curses.A_REVERSE if i == sel else 0
+                if d["connected"]:
+                    attr |= colors["ok"]
+                put(stdscr, y, 1, ("> " if i == sel else "  ") + line, attr)
+                y += 1
+
+            # ---- audio routing: which device plays on which output
+            y += 1
+            put(stdscr, y, 0, "─" * (w - 1), colors["dim"])
+            y += 1
+            put(stdscr, y, 1, "Audio routing", curses.A_BOLD)
+            put(stdscr, y, 16, "(select a device, press r to choose its output)", colors["dim"])
+            y += 1
+            names_by_addr = {d["address"].upper(): d["name"] for d in devs}
+
+            def sink_label(name):
+                if name in sinks_by_name:
+                    return sinks_by_name[name]["desc"]
+                if name.startswith("bluez_output."):
+                    a = name.split(".", 1)[1].replace("_", ":").upper()
+                    return f"{names_by_addr.get(a, a)} (not connected)"
+                return f"{name} (unavailable)"
+
+            rows = []
+            for s in streams:
+                want = routes.get(s["address"])
+                now_on = ", ".join(sink_label(n) for n in s["linked"]) or "nothing"
+                text = f"♪ {names_by_addr.get(s['address'], s['desc'])[:22]:<22} → {now_on}"
+                attr = colors["ok"]
+                if want and want not in s["linked"]:
+                    prev = applied.get(s["id"])
+                    if want not in sinks_by_name:
+                        text += f"   (wanted {sink_label(want)})"
+                        attr = colors["warn"]
+                    elif prev and time.time() - prev[1] > 3:
+                        hint = (" (Easy Effects took it: exclude device there)"
+                                if "easyeffects_sink" in s["linked"] else "")
+                        text += f"   ⚠ wanted {sink_label(want)}{hint}"
+                        attr = colors["warn"]
+                elif not want:
+                    text += "   (default)"
+                rows.append((text, attr))
+            for addr, want in routes.items():
+                if addr not in streaming_addrs:
+                    rows.append((f"  {names_by_addr.get(addr, addr)[:22]:<22} → {sink_label(want)}"
+                                 "   (saved, waiting for audio)", colors["dim"]))
+            if not rows:
+                rows.append(("No Bluetooth audio coming in. Play music on a connected phone.", colors["dim"]))
+            for text, attr in rows:
+                if y >= h - 3:
+                    break
+                put(stdscr, y, 3, text, attr)
+                y += 1
+
+            with STATE.lock:
+                status = STATE.status
+            put(stdscr, h - 3, 0, "─" * (w - 1), colors["dim"])
+            put(stdscr, h - 2, 1, status, colors["warn"])
+            put(stdscr, h - 1, 1,
+                "↑↓ select  s scan  c connect/pair  a connect all  t trust  x forget  d receive  "
+                "r route  o default out  space play  n/b next/prev  +/- vol  P power  q quit", colors["dim"])
+            stdscr.refresh()
+
+            k = stdscr.getch()
+            if k == -1:
+                continue
+            cur = devs[sel] if devs else None
+            try:
+                if k in (ord("q"), 27):
+                    break
+                elif k in (curses.KEY_UP, ord("k")):
+                    sel = max(0, sel - 1)
+                elif k in (curses.KEY_DOWN, ord("j")):
+                    sel = min(len(devs) - 1, sel + 1)
+                elif k == ord("d"):
+                    bt.set_receive_mode(not recv)
+                    STATE.set_status("Receive mode on for 3 minutes. On your phone, open Bluetooth "
+                                     f"and tap '{ad.get('Alias', 'this PC')}'." if not recv
+                                     else "Receive mode off.")
+                elif k == ord("P"):
+                    bt.set_power(not powered)
+                    STATE.set_status("Bluetooth on." if not powered else "Bluetooth off.")
+                elif k == ord("s"):
+                    on = not bt.scanning
+                    bt.set_scan(on)
+                    STATE.set_status(f"Scanning for {SCAN_SECONDS}s... new devices show as 'nearby'. "
+                                     "Select one and press c to pair."
+                                     if on else "Scan stopped.")
+                elif k == ord("c") and cur:
+                    if cur["connected"]:
+                        bt.disconnect(cur["path"])
+                    elif not cur["paired"]:
+                        bt.pair_and_connect(cur["path"])
+                    else:
+                        bt.connect(cur["path"])
+                elif k == ord("t") and cur:
+                    bt.set_trusted(cur["path"], not cur["trusted"])
+                    STATE.set_status(f"{cur['name']}: {'untrusted' if cur['trusted'] else 'trusted (auto-reconnect)'}.")
+                elif k == ord("x") and cur:
+                    if confirm(stdscr, f"Forget {cur['name']}?\nYou will need to pair it again.", colors):
+                        bt.forget(cur["path"])
+                elif k == ord("a"):
+                    bt.connect_all()
+                elif k == ord("r") and cur:
+                    if choose_route(stdscr, cur, sinks, routes, colors):
+                        for sid in [s["id"] for s in streams if s["address"] == cur["address"].upper()]:
+                            applied.pop(sid, None)
+                            if cur["address"].upper() not in routes:
+                                route_stream(sid, None)
+                        last_audio = 0
+                elif k == ord("o"):
+                    choose_output(stdscr, sinks, default_sink, colors)
+                    last_audio = 0
+                elif k == ord(" "):
+                    st = str((pp or {}).get("Status", ""))
+                    bt.player_cmd("Pause" if st == "playing" else "Play", ppath and cur and cur["path"])
+                elif k == ord("n"):
+                    bt.player_cmd("Next", cur and cur["path"])
+                elif k == ord("b"):
+                    bt.player_cmd("Previous", cur and cur["path"])
+                elif k in (ord("+"), ord("=")):
+                    run(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"])
+                    last_audio = 0
+                elif k == ord("-"):
+                    run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"])
+                    last_audio = 0
+            except dbus.DBusException as e:
+                STATE.set_status(f"Error: {e.get_dbus_message()}")
+    finally:
+        bt.shutdown()
+        loop.quit()
+
+
+if __name__ == "__main__":
+    locale.setlocale(locale.LC_ALL, "")
+    try:
+        curses.wrapper(main)
+    except KeyboardInterrupt:
+        pass
