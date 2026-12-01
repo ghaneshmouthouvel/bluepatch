@@ -18,14 +18,18 @@ several at once.
 
 ## Install
 
-Needs Linux with PipeWire and BlueZ.
+Needs Linux with PipeWire and BlueZ. Build it with Rust:
 
 ```sh
-sudo apt install python3-dbus python3-gi
+sudo apt install cargo libpipewire-0.3-dev libclang-dev pkg-config
 git clone https://github.com/ghaneshmouthouvel/bluepatch.git
-ln -s "$PWD/bluepatch/bluepatch" ~/.local/bin/bluepatch
+cd bluepatch && cargo build --release
+install -m 755 target/release/bluepatch ~/.local/bin/
 bluepatch --install-service   # optional: keep routes working when the UI is closed
 ```
+
+One small binary (about 2 MB). The background service uses about 4 MB of
+memory and no CPU while idle.
 
 ## Use
 
