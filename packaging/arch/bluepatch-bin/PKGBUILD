@@ -1,0 +1,25 @@
+# Maintainer: ghaneshmouthouvel <https://github.com/ghaneshmouthouvel>
+pkgname=bluepatch-bin
+_pkgname=bluepatch
+pkgver=0.2.1
+pkgrel=1
+pkgdesc="Use your PC as a Bluetooth speaker for your phone and choose where the music plays (prebuilt)"
+arch=('x86_64')
+url="https://github.com/ghaneshmouthouvel/bluepatch"
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'pipewire' 'wireplumber' 'bluez')
+optdepends=('easyeffects: audio effects; bluepatch can exclude phones from it')
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+source=("$_pkgname-$pkgver::$url/releases/download/v$pkgver/bluepatch-x86_64-linux"
+        "LICENSE-$pkgver::https://raw.githubusercontent.com/ghaneshmouthouvel/bluepatch/v$pkgver/LICENSE"
+        "bluepatch-$pkgver.service::https://raw.githubusercontent.com/ghaneshmouthouvel/bluepatch/v$pkgver/packaging/bluepatch.service")
+sha256sums=('47e16b4f2cd830cae195ffab39ffd3d1df975aad7bc1fe7b76c9883a422ac36b'
+            'd189cfafb6b9f359a981a52a769e71c22c9fbf0ef8842ec3a50a33ccc7cb323c'
+            'b1a35739b9fc128119215870fc833ced00efd3d3f2ba7c6465cf81e3ec60dd63')
+
+package() {
+  install -Dm755 "$_pkgname-$pkgver" "$pkgdir/usr/bin/bluepatch"
+  install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "bluepatch-$pkgver.service" "$pkgdir/usr/lib/systemd/user/bluepatch.service"
+}

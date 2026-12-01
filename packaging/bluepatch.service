@@ -1,0 +1,18 @@
+[Unit]
+Description=bluepatch: route Bluetooth phone audio to chosen outputs
+After=pipewire.service wireplumber.service bluetooth.target
+Wants=wireplumber.service
+
+[Service]
+ExecStart=/usr/bin/bluepatch --daemon
+Restart=on-failure
+RestartSec=3
+# light background job: low CPU/IO priority, soft memory cap
+Nice=10
+CPUWeight=20
+IOSchedulingClass=idle
+MemoryHigh=64M
+TasksMax=64
+
+[Install]
+WantedBy=default.target

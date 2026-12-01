@@ -20,11 +20,25 @@ several at once.
 
 Needs Linux (x86_64) with PipeWire and BlueZ.
 
+**Ubuntu, Debian, Fedora and others**
+
 ```sh
+mkdir -p ~/.local/bin
 curl -Lo ~/.local/bin/bluepatch https://github.com/ghaneshmouthouvel/bluepatch/releases/latest/download/bluepatch-x86_64-linux
 chmod +x ~/.local/bin/bluepatch
 bluepatch --install-service   # optional: keep routes working when the UI is closed
 ```
+
+**Arch Linux**
+
+```sh
+git clone https://github.com/ghaneshmouthouvel/bluepatch.git
+cd bluepatch/packaging/arch/bluepatch-bin && makepkg -si
+systemctl --user enable --now bluepatch   # optional background service
+```
+
+Use `packaging/arch/bluepatch` instead to build from source. Bluetooth is off
+by default on Arch: `sudo systemctl enable --now bluetooth`.
 
 ## Use
 
