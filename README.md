@@ -5,19 +5,7 @@ music to the PC over Bluetooth (A2DP), and bluepatch lets you choose which
 output each phone plays on: HDMI, built-in speakers, or a Bluetooth speaker
 connected to the same PC.
 
-```
-bluepatch  adapter my-pc
-Bluetooth: ON   Receive mode: OFF (press d to pair a new phone)
-Output:    Built-in Audio Digital Stereo (HDMI)  vol 78%
-Playing:   ▶ Artist - Song title
-──────────────────────────────────────────────────────────────
-Devices   (s to scan nearby)
-> ● My Phone      phone   AA:BB:CC:11:22:33  trusted connected ♪ streaming
-  ○ BT Speaker    headset AA:BB:CC:44:55:66  trusted
-──────────────────────────────────────────────────────────────
-Audio routing  (select a device, press r to choose its output)
-   ♪ My Phone     → Built-in Audio Digital Stereo (HDMI)
-```
+![bluepatch screenshot](docs/screenshot.svg)
 
 ## Features
 
